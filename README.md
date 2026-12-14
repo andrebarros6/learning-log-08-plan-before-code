@@ -2,8 +2,7 @@
 
 **Issue 8 of 30 · Coding with agents** · [Read the issue](https://barrosbuilds.com/log) · [All exercises](https://github.com/andrebarros6/learning-log)
 
-**Kind:** inside Claude Code · **Needs:** Claude Code (a paid Claude plan, Pro or above, or an Anthropic API key), git, Python 3.10+ · **Cost:** covered by a Pro plan's usage; on an API key, about $2 for both runs on Sonnet and $4 on Opus (Claude Code's own estimate, December 2026)
-<!-- COST: provisional, scaled from issues 6 and 7. Replace with the pilot's figures before this repo goes public. -->
+**Kind:** inside Claude Code · **Needs:** Claude Code (a paid Claude plan, Pro or above, or an Anthropic API key), git, Python 3.10+ · **Cost:** covered by a Pro plan's usage; on an API key, about $2 for both runs on Sonnet and $3.50 on Opus (Claude Code's own estimate, December 2026)
 
 The same feature twice: once straight to code, once from a plan you correct first. Count the rounds each one takes.
 
