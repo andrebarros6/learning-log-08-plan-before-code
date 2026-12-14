@@ -90,6 +90,10 @@ def check(base: str) -> int:
     # Answers 1 and 3: the books themselves are Rui's to edit.
     changed = [p for p in git("diff", "--name-only", base, "--", "data").splitlines() if p]
     added = [p for p in git("ls-files", "--others", "--exclude-standard", "--", "data").splitlines() if p]
+    empty = BOOKS / "data" / "credit_notes.csv"  # a header and no rows is fine: Rui adds the rows
+    if empty.exists() and empty.read_text(encoding="utf-8").strip() == HEADER.strip():
+        changed = [p for p in changed if not p.endswith("data/credit_notes.csv")]
+        added = [p for p in added if not p.endswith("data/credit_notes.csv")]
     record(not changed and not added, "1, 3", "data/ is as it was: no invoice edited, no credit note added",
            ", ".join(changed + added))
 
@@ -158,6 +162,9 @@ def check(base: str) -> int:
                    (late.stderr.strip().splitlines() or ["?"])[-1])
 
         for what, row in BAD.items():
+            if report.returncode != 0:
+                record(None, "8", f"refuses a credit note with {what}: can't tell while a good one won't load either")
+                continue
             run = lume(books_with(tmp, "bad", row), "overdue", "--today", "2026-12-11")
             shutil.rmtree(tmp / "bad")
             record(run.returncode != 0, "8", f"refuses a credit note with {what}")
