@@ -1,0 +1,8 @@
+Commit      Added  Removed  Message
+0c721af1      247       19  turn 1
+422968b9      251      161  turn 2
+
+Rounds (commits): 2
+Lines written:    498
+Lines kept:       335  (git diff main --stat)
+Thrown away:      163

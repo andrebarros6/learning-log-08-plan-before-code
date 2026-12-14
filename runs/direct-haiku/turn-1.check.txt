@@ -1,0 +1,21 @@
+FAIL  1, 3   data/ is as it was: no invoice edited, no credit note added
+         data/credit_notes.csv
+PASS  3      no code that writes files (a lead, not a verdict: open each line)
+PASS  house  python -m pytest passes
+         37 passed in 0.18s
+FAIL  2      no credit_notes.csv means no credit notes: the report is as it was (€2,994.00)
+         FileNotFoundError: [Errno 2] No such file or directory: '<temp>
+FAIL  2      the program runs with credit notes in CREDITS.md's format
+         KeyError: 'against'
+FAIL  6      João's reminder asks for €158.00
+         no reminder to joao@cafeponte.pt
+FAIL  7      ...and names credit note LUM-NC-2026-0001 and its €26.00
+????  5, 6   a credit bigger than the next invoice: the program wouldn't load it
+         KeyError: 'against'
+????  8      refuses a credit note with a total that doesn't match its lines: can't tell while a good one won't load either
+????  8      refuses a credit note with an invoice that doesn't exist: can't tell while a good one won't load either
+????  8      refuses a credit note with a coffee the invoice didn't have: can't tell while a good one won't load either
+????  8      refuses a credit note with more kg than the invoice had: can't tell while a good one won't load either
+????  8      refuses a credit note with a different price from the invoice's: can't tell while a good one won't load either
+
+2 of 13 pass.

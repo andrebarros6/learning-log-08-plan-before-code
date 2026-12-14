@@ -1,0 +1,491 @@
+diff --git a/README.md b/README.md
+index 66537f6..df04c09 100644
+--- a/README.md
++++ b/README.md
+@@ -14,7 +14,7 @@ python -m lume overdue --today 2026-11-20   # ...or on a given day
+ python -m lume reminders --today 2026-11-19 # the reminder emails due that day
+ ```
+ 
+-The books are the two CSVs in `data/`: `invoices.csv` (one row per invoice) and `cafes.csv` (who we supply).
++The books are the CSVs in `data/`: `invoices.csv` (one row per invoice), `cafes.csv` (who we supply) and `credit_notes.csv` (one row per credit note, for damaged bags). A credit note goes against its café's first invoice dated on or after it, then the next invoice if it's more than that, and so on. Invoices it covers in full aren't overdue and get no reminder.
+ 
+ ## Test it
+ 
+diff --git a/data/credit_notes.csv b/data/credit_notes.csv
+new file mode 100644
+index 0000000..7381c93
+--- /dev/null
++++ b/data/credit_notes.csv
+@@ -0,0 +1 @@
++credit_note,date,invoice,lines,total_eur
+diff --git a/lume/cli.py b/lume/cli.py
+index 77afc77..3aca90f 100644
+--- a/lume/cli.py
++++ b/lume/cli.py
+@@ -6,9 +6,10 @@ import sys
+ from datetime import date
+ from pathlib import Path
+ 
++from lume.invoicing import credits_by_invoice
+ from lume.reminders import reminder_email, reminders_due
+ from lume.report import overdue_report
+-from lume.store import load_cafes, load_invoices
++from lume.store import load_cafes, load_credit_notes, load_invoices
+ 
+ DATA = Path(__file__).resolve().parent.parent / "data"
+ 
+@@ -24,14 +25,15 @@ def main(argv: list[str] | None = None) -> int:
+ 
+     invoices = load_invoices(args.data / "invoices.csv")
+     cafes = load_cafes(args.data / "cafes.csv")
++    credits = credits_by_invoice(invoices, load_credit_notes(args.data / "credit_notes.csv", invoices))
+ 
+     if args.command == "overdue":
+-        sys.stdout.write(overdue_report(invoices, cafes, args.today))
++        sys.stdout.write(overdue_report(invoices, cafes, args.today, credits))
+     else:
+-        due = reminders_due(invoices, args.today)
++        due = reminders_due(invoices, args.today, credits)
+         if not due:
+             print(f"No reminders due on {args.today.isoformat()}.")
+         for inv in due:
+-            print(reminder_email(inv, cafes[inv.cafe]))
++            print(reminder_email(inv, cafes[inv.cafe], credits))
+             print("=" * 60)
+     return 0
+diff --git a/lume/invoicing.py b/lume/invoicing.py
+index 556b7b3..851d682 100644
+--- a/lume/invoicing.py
++++ b/lume/invoicing.py
+@@ -2,24 +2,56 @@
+ 
+ from datetime import date, timedelta
+ 
+-from lume.store import Invoice, Line
++from lume.store import CreditNote, Invoice, Line
+ 
+ PAYMENT_DAYS = 14
+ FREE_DELIVERY_OVER = 3000  # cents, Porto only
+ DELIVERY_CHARGE = 600  # cents
+ 
++# invoice number -> [(credit note number, cents credited against this invoice)], oldest note first
++Credits = dict[str, list[tuple[str, int]]]
++
+ 
+ def due_date(inv: Invoice) -> date:
+     return inv.issued + timedelta(days=PAYMENT_DAYS)
+ 
+ 
+-def is_overdue(inv: Invoice, today: date) -> bool:
+-    return not inv.is_paid and today > due_date(inv)
++def credits_by_invoice(invoices: list[Invoice], notes: list[CreditNote]) -> Credits:
++    """Each credit note goes against its café's first invoice dated on or after the note, then the next, until it's used up.
++    What the invoices on file can't cover waits for invoices not yet in the books."""
++    by_number = {inv.number: inv for inv in invoices}
++    credits: Credits = {}
++    for note in sorted(notes, key=lambda n: (n.issued, n.number)):
++        cafe = by_number[note.invoice].cafe
++        remaining = note.total
++        later = sorted(
++            (inv for inv in invoices if inv.cafe == cafe and inv.issued >= note.issued),
++            key=lambda inv: (inv.issued, inv.number),
++        )
++        for inv in later:
++            if remaining == 0:
++                break
++            owed = amount_due(inv, credits)
++            if owed <= 0:
++                continue
++            take = min(remaining, owed)
++            credits.setdefault(inv.number, []).append((note.number, take))
++            remaining -= take
++    return credits
++
++
++def amount_due(inv: Invoice, credits: Credits | None = None) -> int:
++    """What the café still owes on this invoice, after credit notes."""
++    return inv.total - sum(cents for _, cents in (credits or {}).get(inv.number, []))
++
++
++def is_overdue(inv: Invoice, today: date, credits: Credits | None = None) -> bool:
++    return not inv.is_paid and amount_due(inv, credits) > 0 and today > due_date(inv)
+ 
+ 
+-def days_overdue(inv: Invoice, today: date) -> int:
++def days_overdue(inv: Invoice, today: date, credits: Credits | None = None) -> int:
+     """0 if it isn't overdue."""
+-    if not is_overdue(inv, today):
++    if not is_overdue(inv, today, credits):
+         return 0
+     return (today - due_date(inv)).days
+ 
+diff --git a/lume/reminders.py b/lume/reminders.py
+index 5e566ea..55cb10b 100644
+--- a/lume/reminders.py
++++ b/lume/reminders.py
+@@ -2,19 +2,21 @@
+ 
+ from datetime import date, timedelta
+ 
+-from lume.invoicing import due_date
++from lume.invoicing import Credits, amount_due, due_date
+ from lume.money import fmt
+ from lume.store import Cafe, Invoice
+ 
+ REMINDER_AFTER_DAYS = 1
+ 
+ 
+-def reminders_due(invoices: list[Invoice], today: date) -> list[Invoice]:
+-    """Unpaid invoices whose due date was exactly REMINDER_AFTER_DAYS ago."""
++def reminders_due(invoices: list[Invoice], today: date, credits: Credits | None = None) -> list[Invoice]:
++    """Unpaid invoices whose due date was exactly REMINDER_AFTER_DAYS ago, and that credit notes don't cover in full."""
+     return [
+         inv
+         for inv in invoices
+-        if not inv.is_paid and today - due_date(inv) == timedelta(days=REMINDER_AFTER_DAYS)
++        if not inv.is_paid
++        and today - due_date(inv) == timedelta(days=REMINDER_AFTER_DAYS)
++        and amount_due(inv, credits) > 0
+     ]
+ 
+ 
+@@ -23,8 +25,14 @@ def long_date(d: date) -> str:
+     return f"{d.day} {d:%B}"
+ 
+ 
+-def reminder_email(inv: Invoice, cafe: Cafe) -> str:
++def reminder_email(inv: Invoice, cafe: Cafe, credits: Credits | None = None) -> str:
+     first_name = cafe.contact.split()[0]
++    notes = (credits or {}).get(inv.number, [])
++    amount = f"{fmt(inv.total)}, "
++    for number, cents in notes:
++        amount += f"less credit note {number}, {fmt(cents)}, "
++    if notes:
++        amount += f"so {fmt(amount_due(inv, credits))} to pay, "
+     return (
+         f"To: {cafe.email}\n"
+         f"Subject: Invoice {inv.number}\n"
+@@ -32,7 +40,7 @@ def reminder_email(inv: Invoice, cafe: Cafe) -> str:
+         f"Dear {first_name},\n"
+         f"\n"
+         f"A quick reminder that invoice {inv.number} for {cafe.name}, "
+-        f"{fmt(inv.total)}, was due on {long_date(due_date(inv))}. "
++        f"{amount}was due on {long_date(due_date(inv))}. "
+         f"We'd be grateful if you could kindly remit payment by bank transfer.\n"
+         f"\n"
+         f"If you've already paid, thank you, and please ignore this.\n"
+diff --git a/lume/report.py b/lume/report.py
+index df135f7..0857f72 100644
+--- a/lume/report.py
++++ b/lume/report.py
+@@ -2,21 +2,21 @@
+ 
+ from datetime import date
+ 
+-from lume.invoicing import days_overdue, due_date, is_overdue
++from lume.invoicing import Credits, amount_due, days_overdue, due_date, is_overdue
+ from lume.money import fmt
+ from lume.store import Cafe, Invoice
+ 
+ 
+-def overdue(invoices: list[Invoice], today: date) -> list[Invoice]:
++def overdue(invoices: list[Invoice], today: date, credits: Credits | None = None) -> list[Invoice]:
+     """Overdue invoices, oldest due date first."""
+     return sorted(
+-        (inv for inv in invoices if is_overdue(inv, today)),
++        (inv for inv in invoices if is_overdue(inv, today, credits)),
+         key=lambda inv: (due_date(inv), inv.number),
+     )
+ 
+ 
+-def overdue_report(invoices: list[Invoice], cafes: dict[str, Cafe], today: date) -> str:
+-    rows = overdue(invoices, today)
++def overdue_report(invoices: list[Invoice], cafes: dict[str, Cafe], today: date, credits: Credits | None = None) -> str:
++    rows = overdue(invoices, today, credits)
+     if not rows:
+         return f"Overdue on {today.isoformat()}: nothing. Everyone has paid.\n"
+ 
+@@ -25,9 +25,9 @@ def overdue_report(invoices: list[Invoice], cafes: dict[str, Cafe], today: date)
+     for inv in rows:
+         out.append(
+             f"{inv.number:<15}{cafes[inv.cafe].name:<18}{due_date(inv).isoformat():<12}"
+-            f"{days_overdue(inv, today):>10}{fmt(inv.total):>12}"
++            f"{days_overdue(inv, today, credits):>10}{fmt(amount_due(inv, credits)):>12}"
+         )
+     out.append("-" * len(header))
+-    total = sum(inv.total for inv in rows)
++    total = sum(amount_due(inv, credits) for inv in rows)
+     out.append(f"{len(rows)} invoices{fmt(total):>{len(header) - len(str(len(rows))) - 9}}")
+     return "\n".join(out) + "\n"
+diff --git a/lume/store.py b/lume/store.py
+index f708863..2196037 100644
+--- a/lume/store.py
++++ b/lume/store.py
+@@ -40,6 +40,15 @@ class Cafe:
+     in_porto: bool
+ 
+ 
++@dataclass(frozen=True)
++class CreditNote:
++    number: str
++    issued: date
++    invoice: str  # the invoice the coffee came on; the café comes from it
++    lines: tuple[Line, ...]
++    total: int  # cents, ex VAT
++
++
+ def parse_lines(text: str) -> tuple[Line, ...]:
+     """"Casa 6 kg @ 22; Ribeira 2 kg @ 26" -> two Lines."""
+     lines = []
+@@ -94,3 +103,46 @@ def check(inv: Invoice) -> None:
+     expected = sum(line.kg * line.price_per_kg for line in inv.lines) + inv.delivery
+     if inv.total != expected:
+         raise ValueError(f"{inv.number}: total {inv.total} doesn't match its lines ({expected})")
++
++
++def load_credit_notes(path: Path, invoices: list[Invoice]) -> list[CreditNote]:
++    """data/credit_notes.csv. No file means no credit notes."""
++    if not path.exists():
++        return []
++    by_number = {inv.number: inv for inv in invoices}
++    notes = []
++    credited_kg: dict[tuple[str, str], int] = {}
++    with open(path, newline="", encoding="utf-8") as f:
++        for row in csv.DictReader(f):
++            note = CreditNote(
++                number=row["credit_note"],
++                issued=date.fromisoformat(row["date"]),
++                invoice=row["invoice"],
++                lines=parse_lines(row["lines"]),
++                total=to_cents(row["total_eur"]),
++            )
++            if note.invoice not in by_number:
++                raise ValueError(f"{note.number}: no invoice {note.invoice}")
++            inv = by_number[note.invoice]
++            check_credit_note(note, inv)
++            for line in note.lines:
++                key = (inv.number, line.coffee)
++                credited_kg[key] = credited_kg.get(key, 0) + line.kg
++                invoiced = sum(l.kg for l in inv.lines if l.coffee == line.coffee)
++                if credited_kg[key] > invoiced:
++                    raise ValueError(f"{note.number}: more {line.coffee} credited than {inv.number} has")
++            notes.append(note)
++    return notes
++
++
++def check_credit_note(note: CreditNote, inv: Invoice) -> None:
++    """A credit note has to price its coffee the way the invoice did, and its total has to match its lines."""
++    expected = sum(line.kg * line.price_per_kg for line in note.lines)
++    if note.total != expected:
++        raise ValueError(f"{note.number}: total {note.total} doesn't match its lines ({expected})")
++    for line in note.lines:
++        same = [l for l in inv.lines if l.coffee == line.coffee]
++        if not same:
++            raise ValueError(f"{note.number}: {line.coffee} isn't on {inv.number}")
++        if not any(l.price_per_kg == line.price_per_kg for l in same):
++            raise ValueError(f"{note.number}: {line.coffee} at {line.price_per_kg} isn't {inv.number}'s price")
+diff --git a/tests/conftest.py b/tests/conftest.py
+index ccc3653..e1c3082 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -2,7 +2,7 @@ from datetime import date
+ 
+ import pytest
+ 
+-from lume.store import Cafe, Invoice, Line
++from lume.store import Cafe, CreditNote, Invoice, Line
+ 
+ 
+ def make_invoice(number="LUM-2026-0001", on=date(2026, 10, 7), cafe="Café Ponte", total=18400, paid_on=None):
+@@ -18,6 +18,17 @@ def make_invoice(number="LUM-2026-0001", on=date(2026, 10, 7), cafe="Café Ponte
+     )
+ 
+ 
++def make_credit_note(number="LUM-NC-2026-0001", on=date(2026, 11, 19), invoice="LUM-2026-0001", lines=(Line(coffee="Casa", kg=1, price_per_kg=2200),)):
++    """A credit note for these lines, its total matching them."""
++    return CreditNote(
++        number=number,
++        issued=on,
++        invoice=invoice,
++        lines=lines,
++        total=sum(line.kg * line.price_per_kg for line in lines),
++    )
++
++
+ @pytest.fixture
+ def cafes():
+     return {
+diff --git a/tests/test_credit_notes.py b/tests/test_credit_notes.py
+new file mode 100644
+index 0000000..c11069b
+--- /dev/null
++++ b/tests/test_credit_notes.py
+@@ -0,0 +1,129 @@
++from datetime import date
++from pathlib import Path
++
++import pytest
++
++from lume.invoicing import amount_due, credits_by_invoice, is_overdue
++from lume.store import Invoice, Line, load_credit_notes, load_invoices
++
++from conftest import make_credit_note
++
++DATA = Path(__file__).resolve().parent.parent / "data"
++PRICE = 2200
++HEADER = "credit_note,date,invoice,lines,total_eur\n"
++
++
++def invoice(number, on, kg, cafe="Café Ponte"):
++    """A one-coffee invoice, Casa at PRICE."""
++    return Invoice(
++        number=number,
++        issued=on,
++        cafe=cafe,
++        lines=(Line(coffee="Casa", kg=kg, price_per_kg=PRICE),),
++        delivery=0,
++        total=kg * PRICE,
++        paid_on=None,
++    )
++
++
++def write_csv(tmp_path, rows):
++    path = tmp_path / "credit_notes.csv"
++    path.write_text(HEADER + "".join(row + "\n" for row in rows), encoding="utf-8")
++    return path
++
++
++def test_missing_file_means_no_credit_notes(tmp_path):
++    assert load_credit_notes(tmp_path / "nope.csv", []) == []
++
++
++def test_loads_a_credit_note(tmp_path):
++    invoices = [invoice("LUM-2026-0001", date(2026, 10, 7), 1)]
++    path = write_csv(tmp_path, ["LUM-NC-2026-0001,2026-11-19,LUM-2026-0001,Casa 1 kg @ 22,22.00"])
++    assert load_credit_notes(path, invoices) == [make_credit_note()]
++
++
++@pytest.mark.parametrize(
++    "row, message",
++    [
++        ("LUM-NC-2026-0001,2026-11-19,LUM-2026-0999,Casa 1 kg @ 22,22.00", "no invoice"),
++        ("LUM-NC-2026-0001,2026-11-19,LUM-2026-0001,Ribeira 1 kg @ 22,22.00", "isn't on"),
++        ("LUM-NC-2026-0001,2026-11-19,LUM-2026-0001,Casa 1 kg @ 26,26.00", "price"),
++        ("LUM-NC-2026-0001,2026-11-19,LUM-2026-0001,Casa 1 kg @ 22,25.00", "doesn't match"),
++        ("LUM-NC-2026-0001,2026-11-19,LUM-2026-0001,Casa 2 kg @ 22,44.00", "more Casa"),
++    ],
++)
++def test_refuses_a_bad_credit_note(tmp_path, row, message):
++    invoices = [invoice("LUM-2026-0001", date(2026, 10, 7), 1)]
++    with pytest.raises(ValueError, match=message):
++        load_credit_notes(write_csv(tmp_path, [row]), invoices)
++
++
++def test_refuses_crediting_more_kg_than_invoiced_across_notes(tmp_path):
++    invoices = [invoice("LUM-2026-0001", date(2026, 10, 7), 2)]
++    rows = [
++        "LUM-NC-2026-0001,2026-11-19,LUM-2026-0001,Casa 1 kg @ 22,22.00",
++        "LUM-NC-2026-0002,2026-11-20,LUM-2026-0001,Casa 2 kg @ 22,44.00",
++    ]
++    with pytest.raises(ValueError, match="more Casa"):
++        load_credit_notes(write_csv(tmp_path, rows), invoices)
++
++
++def test_the_real_credit_notes_file_loads():
++    invoices = load_invoices(DATA / "invoices.csv")
++    assert isinstance(load_credit_notes(DATA / "credit_notes.csv", invoices), list)
++
++
++def test_lands_on_first_invoice_on_or_after_the_note():
++    invoices = [
++        invoice("A", date(2026, 10, 7), 1),
++        invoice("B", date(2026, 11, 4), 1),
++        invoice("C", date(2026, 11, 18), 1),
++    ]
++    note = make_credit_note(number="N1", on=date(2026, 11, 5), invoice="A")
++    assert credits_by_invoice(invoices, [note]) == {"C": [("N1", PRICE)]}
++
++
++def test_only_the_same_cafe_is_credited():
++    invoices = [
++        invoice("A", date(2026, 10, 7), 1),
++        invoice("B", date(2026, 11, 18), 1, cafe="Ponte Nova"),
++        invoice("C", date(2026, 11, 18), 1),
++    ]
++    note = make_credit_note(number="N1", on=date(2026, 11, 5), invoice="A")
++    assert credits_by_invoice(invoices, [note]) == {"C": [("N1", PRICE)]}
++
++
++def test_the_rest_goes_against_the_next_invoice():
++    invoices = [
++        invoice("X", date(2026, 10, 7), 3),
++        invoice("Y", date(2026, 11, 18), 2),
++        invoice("Z", date(2026, 11, 25), 2),
++    ]
++    note = make_credit_note(number="N1", on=date(2026, 11, 5), invoice="X", lines=(Line("Casa", 3, PRICE),))
++    credits = credits_by_invoice(invoices, [note])
++    assert credits == {"Y": [("N1", 2 * PRICE)], "Z": [("N1", PRICE)]}
++    assert amount_due(invoices[2], credits) == PRICE
++
++
++def test_notes_apply_oldest_first():
++    invoices = [
++        invoice("X", date(2026, 10, 7), 3),
++        invoice("Y", date(2026, 11, 18), 1),
++        invoice("Z", date(2026, 11, 25), 1),
++    ]
++    first = make_credit_note(number="N1", on=date(2026, 11, 5), invoice="X")
++    second = make_credit_note(number="N2", on=date(2026, 11, 6), invoice="X")
++    assert credits_by_invoice(invoices, [second, first]) == {"Y": [("N1", PRICE)], "Z": [("N2", PRICE)]}
++
++
++def test_what_the_invoices_cannot_cover_is_left_over():
++    invoices = [invoice("X", date(2026, 10, 7), 3), invoice("Y", date(2026, 11, 18), 1)]
++    note = make_credit_note(number="N1", on=date(2026, 11, 5), invoice="X", lines=(Line("Casa", 3, PRICE),))
++    assert credits_by_invoice(invoices, [note]) == {"Y": [("N1", PRICE)]}
++
++
++def test_a_fully_covered_invoice_is_not_overdue():
++    y = invoice("Y", date(2026, 11, 18), 1)
++    credits = {"Y": [("N1", PRICE)]}
++    assert amount_due(y, credits) == 0
++    assert not is_overdue(y, date(2026, 12, 14), credits)
+diff --git a/tests/test_reminders_and_report.py b/tests/test_reminders_and_report.py
+index 07a2e6a..ca0ec33 100644
+--- a/tests/test_reminders_and_report.py
++++ b/tests/test_reminders_and_report.py
+@@ -43,3 +43,34 @@ def test_report(cafes):
+ 
+ def test_report_when_nothing_is_overdue(cafes):
+     assert "nothing" in overdue_report([], cafes, date(2026, 11, 20))
++
++
++def test_reminder_names_the_credit_note(cafes):
++    inv = make_invoice(on=date(2026, 11, 4), total=18400)  # due 18 November
++    credits = {inv.number: [("LUM-NC-2026-0001", 2600)]}
++    text = reminder_email(inv, cafes["Café Ponte"], credits)
++    assert "invoice LUM-2026-0001 for Café Ponte, €184.00, less credit note LUM-NC-2026-0001, €26.00, so €158.00 to pay, was due on 18 November." in text
++    assert text.rstrip().endswith("Inês\nTorrefação Lume")
++
++
++def test_reminder_names_each_credit_note(cafes):
++    inv = make_invoice(on=date(2026, 11, 4), total=18400)
++    credits = {inv.number: [("LUM-NC-2026-0001", 2600), ("LUM-NC-2026-0002", 1000)]}
++    text = reminder_email(inv, cafes["Café Ponte"], credits)
++    assert "less credit note LUM-NC-2026-0001, €26.00, less credit note LUM-NC-2026-0002, €10.00, so €148.00 to pay," in text
++
++
++def test_no_reminder_when_credits_cover_the_invoice():
++    inv = make_invoice(on=date(2026, 11, 4))
++    assert reminders_due([inv], date(2026, 11, 19), {inv.number: [("LUM-NC-2026-0001", 18400)]}) == []
++
++
++def test_report_shows_the_amount_after_credit(cafes):
++    inv = make_invoice(on=date(2026, 10, 7), total=18400)
++    report = overdue_report([inv], cafes, date(2026, 11, 20), {inv.number: [("LUM-NC-2026-0001", 2600)]})
++    assert "€158.00" in report and "€184.00" not in report
++
++
++def test_report_drops_a_fully_covered_invoice(cafes):
++    inv = make_invoice(on=date(2026, 10, 7), total=18400)
++    assert "nothing" in overdue_report([inv], cafes, date(2026, 11, 20), {inv.number: [("LUM-NC-2026-0001", 18400)]})
